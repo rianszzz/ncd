@@ -13,36 +13,81 @@ import (
 	"github.com/ncd/backend/internal/repository"
 )
 
+const dialRetryCooldown = 5 * time.Second
+
 var (
 	Repo         *repository.Queries
 	DBPool       *pgxpool.Pool
-	dbPoolMutex  sync.Mutex
+	dbPoolMutex  sync.RWMutex
+	dbDialMutex  sync.Mutex
+	lastDialFail time.Time
 )
 
+// initAllModules ensures all module tables and initial states are ready before exposing the pool.
+func initAllModules(pool *pgxpool.Pool) {
+	if pool == nil {
+		return
+	}
+
+	var wg sync.WaitGroup
+	initializers := []func(*pgxpool.Pool){
+		InitTokensDB,
+		InitAchievementsDB,
+		InitNewsDB,
+		InitApplicationsDB,
+		InitDocumentsDB,
+		InitFinanceDB,
+		InitLearningSessionsDB,
+	}
+
+	wg.Add(len(initializers))
+	for _, initFn := range initializers {
+		go func(fn func(*pgxpool.Pool)) {
+			defer wg.Done()
+			fn(pool)
+		}(initFn)
+	}
+	wg.Wait()
+
+	InitPerformanceIndexes(pool)
+}
+
 func SetDB(pool *pgxpool.Pool, r *repository.Queries) {
+	initAllModules(pool)
+
+	dbPoolMutex.Lock()
+	oldPool := DBPool
 	DBPool = pool
 	Repo = r
-	InitTokensDB(pool)
-	InitAchievementsDB(pool)
-	InitNewsDB(pool)
-	InitApplicationsDB(pool)
-	InitFinanceDB(pool)
-	InitLearningSessionsDB(pool)
-	InitPerformanceIndexes(pool)
+	dbPoolMutex.Unlock()
+
+	if oldPool != nil && oldPool != pool {
+		oldPool.Close()
+	}
 }
 
 // GetDBPool mengembalikan DBPool yang aktif. Jika nil (misal cold-start Vercel atau delay koneksi),
 // fungsi ini akan mencoba menghubungkan kembali secara lazy dan aman thread.
 func GetDBPool() *pgxpool.Pool {
-	if DBPool != nil {
-		return DBPool
+	dbPoolMutex.RLock()
+	activePool := DBPool
+	dbPoolMutex.RUnlock()
+	if activePool != nil {
+		return activePool
 	}
 
-	dbPoolMutex.Lock()
-	defer dbPoolMutex.Unlock()
+	dbDialMutex.Lock()
+	defer dbDialMutex.Unlock()
 
-	if DBPool != nil {
-		return DBPool
+	dbPoolMutex.RLock()
+	activePool = DBPool
+	dbPoolMutex.RUnlock()
+	if activePool != nil {
+		return activePool
+	}
+
+	if !lastDialFail.IsZero() && time.Since(lastDialFail) < dialRetryCooldown {
+		return nil
 	}
 
 	dbURL := os.Getenv("DATABASE_URL")
@@ -50,15 +95,14 @@ func GetDBPool() *pgxpool.Pool {
 		return nil
 	}
 
-	if strings.Contains(dbURL, "pooler.supabase.com:5432") {
-		dbURL = strings.Replace(dbURL, "pooler.supabase.com:5432", "pooler.supabase.com:6543", 1)
-	}
+	dbURL = strings.Replace(dbURL, "pooler.supabase.com:5432", "pooler.supabase.com:6543", 1)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 
 	poolCfg, err := pgxpool.ParseConfig(dbURL)
 	if err != nil {
+		lastDialFail = time.Now()
 		log.Printf("[NCD Database Lazy] Gagal parse database URL: %v\n", err)
 		return nil
 	}
@@ -71,20 +115,23 @@ func GetDBPool() *pgxpool.Pool {
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
+		lastDialFail = time.Now()
 		log.Printf("[NCD Database Lazy] Gagal inisialisasi pool PostgreSQL: %v\n", err)
 		return nil
 	}
 
 	if err := pool.Ping(ctx); err != nil {
+		lastDialFail = time.Now()
 		log.Printf("[NCD Database Lazy] Ping PostgreSQL timeout/gagal: %v\n", err)
 		pool.Close()
 		return nil
 	}
 
+	lastDialFail = time.Time{}
 	log.Printf("[NCD Database Lazy] Berhasil terhubung ke PostgreSQL via Lazy Connect\n")
 	repo := repository.New(pool)
 	SetDB(pool, repo)
-	return DBPool
+	return pool
 }
 
 func InitPerformanceIndexes(pool *pgxpool.Pool) {
@@ -101,10 +148,12 @@ func InitPerformanceIndexes(pool *pgxpool.Pool) {
 		"CREATE INDEX IF NOT EXISTS idx_access_tokens_role ON access_tokens(role);",
 		"CREATE INDEX IF NOT EXISTS idx_portal_posts_published ON portal_posts(published_at DESC);",
 		"CREATE INDEX IF NOT EXISTS idx_portal_competitions_status ON portal_competitions(status);",
-		"CREATE INDEX IF NOT EXISTS idx_finance_status_date ON finance_transactions(status, transaction_date DESC);",
+		"CREATE INDEX IF NOT EXISTS idx_portal_finance_status_date ON portal_finance_transactions(status, transaction_date DESC);",
 	}
 
 	for _, q := range indexQueries {
-		_, _ = pool.Exec(ctx, q)
+		if _, err := pool.Exec(ctx, q); err != nil {
+			log.Printf("[NCD Database Index] Gagal membuat indeks (%s): %v\n", q, err)
+		}
 	}
 }

@@ -274,3 +274,175 @@ func TestMonotonicTransactionNumberGeneration(t *testing.T) {
 		t.Fatalf("expected next transaction number to be NCD-TRX-202611-0007 when 0006 is skipped, got %s", nextSkipped)
 	}
 }
+
+func TestCheckerCannotEditDraftAndSelfVerify(t *testing.T) {
+	txLock.Lock()
+	initialTxs := make([]TransactionDTO, len(transactions))
+	copy(initialTxs, transactions)
+	txLock.Unlock()
+
+	t.Cleanup(func() {
+		txLock.Lock()
+		transactions = initialTxs
+		saveTransactionsToDiskLocked()
+		txLock.Unlock()
+	})
+
+	ben1 := &middleware.UserClaims{UserID: "user-ben1", FullName: "Bendahara Satu", Role: "BENDAHARA_I"}
+	ben2 := &middleware.UserClaims{UserID: "user-ben2", FullName: "Bendahara Dua", Role: "BENDAHARA_II"}
+
+	// 1. Bendahara I creates draft
+	createBody, _ := json.Marshal(map[string]any{
+		"type":             "EXPENSE",
+		"category_name":    "Operasional",
+		"amount":           50000.0,
+		"description":      "Beli alat tulis",
+		"person_in_charge": "Bendahara Satu",
+		"receipt_url":      "https://example.com/nota.jpg",
+		"transaction_date": "2026-11-20",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/finance/transactions", bytes.NewReader(createBody))
+	req = req.WithContext(context.WithValue(req.Context(), middleware.UserContextKey, ben1))
+	w := httptest.NewRecorder()
+	CreateTransaction(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("expected 201 Created, got %d: %s", w.Code, w.Body.String())
+	}
+
+	var created TransactionDTO
+	_ = json.NewDecoder(w.Body).Decode(&created)
+
+	// 2. Bendahara II (Checker) edits the draft amount
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", created.ID)
+	updateBody, _ := json.Marshal(map[string]any{
+		"type":             "EXPENSE",
+		"category_name":    "Operasional",
+		"amount":           5000000.0,
+		"description":      "Beli alat tulis (revisi checker)",
+		"person_in_charge": "Bendahara Dua",
+		"receipt_url":      "https://example.com/nota.jpg",
+		"transaction_date": "2026-11-20",
+	})
+	reqUpd := httptest.NewRequest(http.MethodPut, "/api/v1/finance/transactions/"+created.ID, bytes.NewReader(updateBody))
+	reqUpd = reqUpd.WithContext(context.WithValue(reqUpd.Context(), chi.RouteCtxKey, rctx))
+	reqUpd = reqUpd.WithContext(context.WithValue(reqUpd.Context(), middleware.UserContextKey, ben2))
+	wUpd := httptest.NewRecorder()
+	UpdateTransaction(wUpd, reqUpd)
+	if wUpd.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on update, got %d: %s", wUpd.Code, wUpd.Body.String())
+	}
+
+	var updated TransactionDTO
+	_ = json.NewDecoder(wUpd.Body).Decode(&updated)
+	if updated.MakerID != ben2.UserID {
+		t.Fatalf("expected MakerID to transfer to editor %s, got %s", ben2.UserID, updated.MakerID)
+	}
+
+	// 3. Bendahara II tries to verify their own edited draft -> MUST BE FORBIDDEN (403)
+	reqVerify := httptest.NewRequest(http.MethodPost, "/api/v1/finance/transactions/"+created.ID+"/verify", nil)
+	reqVerify = reqVerify.WithContext(context.WithValue(reqVerify.Context(), chi.RouteCtxKey, rctx))
+	reqVerify = reqVerify.WithContext(context.WithValue(reqVerify.Context(), middleware.UserContextKey, ben2))
+	wVerify := httptest.NewRecorder()
+	VerifyTransaction(wVerify, reqVerify)
+	if wVerify.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden when checker tries to self-verify edited draft, got %d: %s", wVerify.Code, wVerify.Body.String())
+	}
+}
+
+func TestVoidTransactionBlockedOnVerifiedTransaction(t *testing.T) {
+	txLock.Lock()
+	initialTxs := make([]TransactionDTO, len(transactions))
+	copy(initialTxs, transactions)
+	txLock.Unlock()
+
+	t.Cleanup(func() {
+		txLock.Lock()
+		transactions = initialTxs
+		saveTransactionsToDiskLocked()
+		txLock.Unlock()
+	})
+
+	ben1 := &middleware.UserClaims{UserID: "user-ben1", FullName: "Bendahara Satu", Role: "BENDAHARA_I"}
+	ben2 := &middleware.UserClaims{UserID: "user-ben2", FullName: "Bendahara Dua", Role: "BENDAHARA_II"}
+
+	createBody, _ := json.Marshal(map[string]any{
+		"type":             "INCOME",
+		"category_name":    "Kas",
+		"amount":           25000.0,
+		"description":      "Test void guard",
+		"person_in_charge": "Bendahara Satu",
+		"receipt_url":      "https://example.com/nota.jpg",
+	})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/finance/transactions", bytes.NewReader(createBody))
+	req = req.WithContext(context.WithValue(req.Context(), middleware.UserContextKey, ben1))
+	w := httptest.NewRecorder()
+	CreateTransaction(w, req)
+
+	var created TransactionDTO
+	_ = json.NewDecoder(w.Body).Decode(&created)
+
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("id", created.ID)
+	reqVer := httptest.NewRequest(http.MethodPost, "/api/v1/finance/transactions/"+created.ID+"/verify", nil)
+	reqVer = reqVer.WithContext(context.WithValue(reqVer.Context(), chi.RouteCtxKey, rctx))
+	reqVer = reqVer.WithContext(context.WithValue(reqVer.Context(), middleware.UserContextKey, ben2))
+	wVer := httptest.NewRecorder()
+	VerifyTransaction(wVer, reqVer)
+	if wVer.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK on verify, got %d", wVer.Code)
+	}
+
+	// Attempt direct /void on VERIFIED transaction -> MUST BE REJECTED (400)
+	voidBody, _ := json.Marshal(map[string]string{"reason": "Bypass dual control"})
+	reqVoid := httptest.NewRequest(http.MethodPost, "/api/v1/finance/transactions/"+created.ID+"/void", bytes.NewReader(voidBody))
+	reqVoid = reqVoid.WithContext(context.WithValue(reqVoid.Context(), chi.RouteCtxKey, rctx))
+	reqVoid = reqVoid.WithContext(context.WithValue(reqVoid.Context(), middleware.UserContextKey, ben2))
+	wVoid := httptest.NewRecorder()
+	VoidTransaction(wVoid, reqVoid)
+	if wVoid.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request when directly voiding VERIFIED transaction, got %d: %s", wVoid.Code, wVoid.Body.String())
+	}
+}
+
+func TestTransactionValidationSecurityAndJSONErrors(t *testing.T) {
+	ben1 := &middleware.UserClaims{UserID: "user-ben1", FullName: "Bendahara Satu", Role: "BENDAHARA_I"}
+
+	// 1. Reject SVG XSS Data URI
+	svgPayload, _ := json.Marshal(map[string]any{
+		"type":             "INCOME",
+		"category_name":    "Kas",
+		"amount":           10000.0,
+		"description":      "SVG XSS test",
+		"person_in_charge": "Tester",
+		"receipt_url":      "data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+PC9zdmc+",
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/finance/transactions", bytes.NewReader(svgPayload))
+	req1 = req1.WithContext(context.WithValue(req1.Context(), middleware.UserContextKey, ben1))
+	w1 := httptest.NewRecorder()
+	CreateTransaction(w1, req1)
+	if w1.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for SVG Data URI, got %d", w1.Code)
+	}
+	if ct := w1.Header().Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("expected Content-Type application/json on error response, got %q", ct)
+	}
+
+	// 2. Reject invalid transaction_date format
+	datePayload, _ := json.Marshal(map[string]any{
+		"type":             "INCOME",
+		"category_name":    "Kas",
+		"amount":           10000.0,
+		"description":      "Invalid date format",
+		"person_in_charge": "Tester",
+		"receipt_url":      "https://example.com/nota.jpg",
+		"transaction_date": "25-11-2026",
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/finance/transactions", bytes.NewReader(datePayload))
+	req2 = req2.WithContext(context.WithValue(req2.Context(), middleware.UserContextKey, ben1))
+	w2 := httptest.NewRecorder()
+	CreateTransaction(w2, req2)
+	if w2.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 Bad Request for non-ISO transaction_date, got %d", w2.Code)
+	}
+}

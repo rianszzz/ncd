@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/ncd/backend/internal/middleware"
 	"github.com/ncd/backend/internal/storage"
 )
@@ -32,10 +34,12 @@ const documentsFileName = "documents.json"
 var (
 	docLock  sync.RWMutex
 	docsList = []OrganizationDocument{}
-	docsInit sync.Once
 )
 
-func initDocs() {
+func loadDocsFromDisk() {
+	docLock.Lock()
+	defer docLock.Unlock()
+
 	var loaded []OrganizationDocument
 	if err := storage.LoadJSON(documentsFileName, &loaded); err == nil {
 		docsList = loaded
@@ -49,9 +53,90 @@ func saveDocsToDiskLocked() {
 	_ = storage.SaveJSON(documentsFileName, docsList)
 }
 
+func init() {
+	loadDocsFromDisk()
+}
+
+// InitDocumentsDB creates the PostgreSQL table for organization documents if not existing.
+func InitDocumentsDB(pool *pgxpool.Pool) {
+	if pool == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	createTableQuery := `
+	CREATE TABLE IF NOT EXISTS portal_documents (
+		id VARCHAR(100) PRIMARY KEY,
+		title VARCHAR(255) NOT NULL,
+		date VARCHAR(50) NOT NULL,
+		category VARCHAR(50) NOT NULL,
+		summary TEXT NOT NULL,
+		content_md TEXT NOT NULL,
+		file_link TEXT DEFAULT '',
+		author VARCHAR(150) NOT NULL,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_portal_documents_created ON portal_documents(created_at DESC);
+	`
+	if _, err := pool.Exec(ctx, createTableQuery); err != nil {
+		return
+	}
+
+	// Dual-Sync Auto-Seed: carry over any local-only docs from before the DB existed
+	docLock.RLock()
+	toSeed := make([]OrganizationDocument, len(docsList))
+	copy(toSeed, docsList)
+	docLock.RUnlock()
+
+	for _, d := range toSeed {
+		_, _ = pool.Exec(ctx, `
+			INSERT INTO portal_documents (id, title, date, category, summary, content_md, file_link, author, created_at, updated_at)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+			ON CONFLICT (id) DO NOTHING
+		`, d.ID, d.Title, d.Date, d.Category, d.Summary, d.ContentMD, d.FileLink, d.Author, d.CreatedAt, d.UpdatedAt)
+	}
+
+	SyncDocumentsFromDB(ctx, pool)
+}
+
+// SyncDocumentsFromDB loads documents from PostgreSQL into memory and disk cache.
+func SyncDocumentsFromDB(ctx context.Context, pool *pgxpool.Pool) {
+	if pool == nil {
+		return
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT id, title, date, category, summary, content_md, file_link, author, created_at, updated_at
+		FROM portal_documents
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	loaded := []OrganizationDocument{}
+	for rows.Next() {
+		var d OrganizationDocument
+		if err := rows.Scan(&d.ID, &d.Title, &d.Date, &d.Category, &d.Summary, &d.ContentMD, &d.FileLink, &d.Author, &d.CreatedAt, &d.UpdatedAt); err == nil {
+			loaded = append(loaded, d)
+		}
+	}
+
+	docLock.Lock()
+	docsList = loaded
+	saveDocsToDiskLocked()
+	docLock.Unlock()
+}
+
 // ListDocuments mengembalikan daftar dokumen & notulensi organisasi
 func ListDocuments(w http.ResponseWriter, r *http.Request) {
-	docsInit.Do(initDocs)
+	if DBPool != nil {
+		SyncDocumentsFromDB(r.Context(), DBPool)
+	}
+
 	docLock.RLock()
 	defer docLock.RUnlock()
 
@@ -66,8 +151,6 @@ func CreateDocument(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return
 	}
-
-	docsInit.Do(initDocs)
 
 	var req OrganizationDocument
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -98,6 +181,19 @@ func CreateDocument(w http.ResponseWriter, r *http.Request) {
 	req.CreatedAt = time.Now()
 	req.UpdatedAt = time.Now()
 
+	if DBPool != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		_, err := DBPool.Exec(ctx, `
+			INSERT INTO portal_documents (id, title, date, category, summary, content_md, file_link, author, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		`, req.ID, req.Title, req.Date, req.Category, req.Summary, req.ContentMD, req.FileLink, req.Author, req.CreatedAt, req.UpdatedAt)
+		if err != nil {
+			http.Error(w, `{"error":"Gagal menyimpan dokumen ke database"}`, http.StatusInternalServerError)
+			return
+		}
+	}
+
 	docLock.Lock()
 	docsList = append([]OrganizationDocument{req}, docsList...)
 	saveDocsToDiskLocked()
@@ -116,24 +212,31 @@ func DeleteDocument(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	docsInit.Do(initDocs)
+	if DBPool != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		_, _ = DBPool.Exec(ctx, "DELETE FROM portal_documents WHERE id = $1", id)
+	}
+
 	docLock.Lock()
 	defer docLock.Unlock()
 
-	idx := -1
-	for i, d := range docsList {
+	found := false
+	updated := make([]OrganizationDocument, 0, len(docsList))
+	for _, d := range docsList {
 		if d.ID == id {
-			idx = i
-			break
+			found = true
+			continue
 		}
+		updated = append(updated, d)
 	}
 
-	if idx == -1 {
+	if !found && DBPool == nil {
 		http.Error(w, "Dokumen tidak ditemukan", http.StatusNotFound)
 		return
 	}
 
-	docsList = append(docsList[:idx], docsList[idx+1:]...)
+	docsList = updated
 	saveDocsToDiskLocked()
 
 	w.Header().Set("Content-Type", "application/json")

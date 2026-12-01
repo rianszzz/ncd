@@ -766,9 +766,10 @@ func ListLearningSessionRegistrations(w http.ResponseWriter, r *http.Request) {
 	var filtered []LearningSessionRegistration
 
 	for _, reg := range lsRegistrations {
-		if reg.ClassSlug == "fawwaz-webdev" {
+		switch reg.ClassSlug {
+		case "fawwaz-webdev":
 			fawwazCount++
-		} else if reg.ClassSlug == "fauzan-team101" {
+		case "fauzan-team101":
 			fauzanCount++
 		}
 

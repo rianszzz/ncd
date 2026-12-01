@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -39,70 +40,40 @@ type CreateTokenRequest struct {
 }
 
 var (
-	tokenLock sync.RWMutex
-	accessKeys = []AccessKey{
-		{
-			ID:        "tok-god-1",
-			Key:       "NCD-OPUNG",
-			Role:      "GOD_ADMIN",
-			Assignee:  "Rianszzz",
-			Position:  "Developer Lead & System Architect",
-			Email:     "godadmin@ncd.dev",
-			IsActive:  true,
-			CreatedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "tok-chair-1",
-			Key:       "NCD-MIRJOY",
-			Role:      "SUPER_ADMIN",
-			Assignee:  "Mirza Danisywar Noor Wahyu",
-			Position:  "Chairman",
-			Email:     "chairman@ncd.dev",
-			IsActive:  true,
-			CreatedAt: time.Date(2026, 1, 10, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "tok-ec5b6008",
-			Key:       "NCD-MANGU",
-			Role:      "SUPER_ADMIN",
-			Assignee:  "Fauzan Al Farikhi",
-			Position:  "Vice Chairman",
-			Email:     "fauzan.al.farikhi@ncd.dev",
-			IsActive:  true,
-			CreatedAt: time.Date(2026, 1, 12, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "tok-bend1-1",
-			Key:       "NCD-BENDAHARA1-2026",
-			Role:      "BENDAHARA_I",
-			Assignee:  "Muhammad Iqbal Fajri",
-			Position:  "Bendahara I (Maker)",
-			Email:     "bendahara1@ncd.dev",
-			IsActive:  true,
-			CreatedAt: time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "tok-bend2-1",
-			Key:       "NCD-BENDAHARA2-2026",
-			Role:      "BENDAHARA_II",
-			Assignee:  "Sri Gunarti Wijiastuti",
-			Position:  "Bendahara II (Checker)",
-			Email:     "bendahara2@ncd.dev",
-			IsActive:  true,
-			CreatedAt: time.Date(2026, 1, 15, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "tok-sekr-1",
-			Key:       "NCD-SEKRETARIS-2026",
-			Role:      "SEKRETARIS",
-			Assignee:  "Annisa Saskia",
-			Position:  "Sekretaris I",
-			Email:     "sekretaris1@ncd.dev",
-			IsActive:  true,
-			CreatedAt: time.Date(2026, 1, 20, 0, 0, 0, 0, time.UTC),
-		},
-	}
+	tokenLock  sync.RWMutex
+	accessKeys = seedAccessKeys()
 )
+
+// seedAccessKeys builds the initial roster for a brand-new database or no-DB
+// local dev. Keys are random per process start — never hardcode real secrets
+// in source (was: static guessable keys committed to a public repo). Once a
+// database exists, InitTokensDB/SyncTokensFromDB take over and these values
+// are only ever used once (ON CONFLICT DO NOTHING).
+func seedAccessKeys() []AccessKey {
+	seeds := []struct{ id, role, assignee, position, email string }{
+		{"tok-god-1", "GOD_ADMIN", "Rianszzz", "Developer Lead & System Architect", "godadmin@ncd.dev"},
+		{"tok-chair-1", "SUPER_ADMIN", "Mirza Danisywar Noor Wahyu", "Chairman", "chairman@ncd.dev"},
+		{"tok-ec5b6008", "SUPER_ADMIN", "Fauzan Al Farikhi", "Vice Chairman", "fauzan.al.farikhi@ncd.dev"},
+		{"tok-bend1-1", "BENDAHARA_I", "Muhammad Iqbal Fajri", "Bendahara I (Maker)", "bendahara1@ncd.dev"},
+		{"tok-bend2-1", "BENDAHARA_II", "Sri Gunarti Wijiastuti", "Bendahara II (Checker)", "bendahara2@ncd.dev"},
+		{"tok-sekr-1", "SEKRETARIS", "Annisa Saskia", "Sekretaris I", "sekretaris1@ncd.dev"},
+	}
+	keys := make([]AccessKey, len(seeds))
+	for i, s := range seeds {
+		key := generateAccessKey(s.role)
+		keys[i] = AccessKey{ID: s.id, Key: key, Role: s.role, Assignee: s.assignee, Position: s.position, Email: s.email, IsActive: true, CreatedAt: time.Now()}
+		log.Printf("[NCD Seed] %s (%s) access key: %s (only used if no DB row exists yet)\n", s.assignee, s.role, key)
+	}
+	return keys
+}
+
+// generateAccessKey returns a random "NCD-{ROLE}-{8 hex chars}" key. Shared by
+// seedAccessKeys and CreateToken so there's one source of randomness.
+func generateAccessKey(role string) string {
+	b := make([]byte, 4)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("NCD-%s-%s", strings.ReplaceAll(role, "_", ""), strings.ToUpper(hex.EncodeToString(b)))
+}
 
 const tokensDataFile = "tokens.json"
 
@@ -363,10 +334,7 @@ func CreateToken(w http.ResponseWriter, r *http.Request) {
 		generatedKey = cleanKey
 	} else {
 		for {
-			randomBytes := make([]byte, 4)
-			_, _ = rand.Read(randomBytes)
-			suffix := strings.ToUpper(hex.EncodeToString(randomBytes))
-			candidate := fmt.Sprintf("NCD-%s-%s", strings.ReplaceAll(role, "_", ""), suffix)
+			candidate := generateAccessKey(role)
 			exists := false
 			for _, k := range accessKeys {
 				if strings.EqualFold(k.Key, candidate) {
